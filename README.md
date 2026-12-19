@@ -52,3 +52,20 @@ adb shell su -c 'uname -r; zcat /proc/config.gz | grep -E "CONFIG_(PID_NS|IPC_NS
 # 回滚
 adb shell su -c 'dd if=/data/local/tmp/boot_a.bak of=/dev/block/by-name/boot_a bs=4M'
 ```
+
+## 构建结果（2026-12-20 首次跑通）
+
+- Run: `50512969071`，Workflow: Build K40 (alioth) Docker Kernel，一次通过（WireGuard 未降级）
+- Artifact: `k40-docker-boot`（id 17319599741）
+- 产物 `boot-docker.img`：70,705,152 字节，MD5 `6ea0f902276281b72d1e5315a34f6743`
+  - header v3 / kernel raw Image 44,292,108 字节 / ramdisk 20,119,080 字节（与原 ramdisk 逐字节一致，Magisk 30.7 的 `.backup/.magisk`、`overlay.d/sbin/magisk.xz`、`init-ld.xz`、`stub.xz` 全在）
+  - 内核 Image 内含版本串 `4.19.157-perf-g92c089fc2d37`；`kernel/out/include/config/kernel.release` = `4.19.157-perf-g92c089fc2d37`
+  - `out/.config`：`PID_NS/IPC_NS/USER_NS/CGROUP_DEVICE/CGROUP_PIDS/POSIX_MQUEUE/BRIDGE_NETFILTER/NETFILTER_XT_MATCH_ADDRTYPE/IP6_NF_NAT/OVERLAY_FS/MEMCG/MODVERSIONS/WIREGUARD` 全部 `=y`；`MODULE_SIG` 未开
+
+### 为了跑通做出的 5 处适配（与小米6的差异）
+
+1. `scripts/patch-modversions.py`：4.19 的 `check_version()` 是回移后的签名 `check_version(const struct load_info *info, ...)`，改为用正则定位函数体插入 `return 1`。
+2. `scripts/patch-kernel-extras.py`：4.19.113 `lib/string.c` 没有 `stpcpy()`，clang 12 把 `tty_io.c:1137` 的 `strcpy` 优化成 `stpcpy` 导致链接失败；补上 mainline 后来加的 `stpcpy`。
+3. `scripts/patch-wg-alioth.py`：CAF 4.19 树的 `ipv6_stub` 只有旧接口 `ipv6_dst_lookup`，没有 `ipv6_dst_lookup_flow`；WireGuard compat 的版本兜底宏因 SUBLEVEL 被钉成 157 不生效，直接改 `net/wireguard/socket.c` 调旧 API。
+4. `KCFLAGS=-Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types`：源码树自带 `-Werror` 针对旧代码，clang 12 在 `fs/nfs/read.c` 断编译，定向降级（NFS/CIFS 保留）。
+5. `HOSTCFLAGS=-fcommon`：Ubuntu 22.04 gcc 11 默认 `-fno-common`，`scripts/dtc` 报 `yylloc multiple definition`。
