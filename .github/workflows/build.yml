@@ -5,7 +5,7 @@ on:
     branches: [ main ]
     paths:
       - '.github/workflows/build.yml'
-      - 'scripts/patch-modversions.py'
+      - 'scripts/**'
       - 'docker.config'
       - 'kernel.config'
       - 'boot.img.gz'
@@ -95,6 +95,9 @@ jobs:
           # [修复4] 原厂 vendor .ko 的 MODVERSIONS CRC 与公开树永远对不上
           # （且我们改了 config），跳过 check_version 校验，否则 wlan/audio/exfat 全挂。
           python3 ../scripts/patch-modversions.py kernel/module.c
+          # [修复4b] 4.19.113 的 lib/string.c 没有 stpcpy()，clang 12 会把部分 strcpy
+          # 优化成 stpcpy 调用 → tty_io.c: undefined reference to `stpcpy'
+          python3 ../scripts/patch-kernel-extras.py .
           grep -n -A8 'static int check_version(Elf_Shdr' kernel/module.c | head -14
           echo "Kernel version: $(make kernelversion)"
           # [修复5] 源码树自带 -Werror=incompatible-pointer-types（clang 10 不会报的旧代码），
@@ -119,13 +122,21 @@ jobs:
           ../wg-compat/kernel-tree-scripts/jury-rig.sh . 2>&1 | tee ../wg-integration.log
           RC=${PIPESTATUS[0]}
           if [ $RC -eq 0 ] && [ -e net/wireguard/Kconfig ]; then
+            # [差异] 小米6 的 4.4 树没这个问题；alioth 的 CAF 4.19 树 ipv6_stub 还是旧接口
+            # （只有 ipv6_dst_lookup，没有 ipv6_dst_lookup_flow）。上游 compat.h 的版本
+            # 兜底宏只在 < 4.19.119 生效，我们把 SUBLEVEL 钉成 157 后宏不触发，
+            # 所以直接改 socket.c 走旧 API。
+            python3 ../scripts/patch-wg-alioth.py net/wireguard/socket.c 2>&1 | tee -a ../wg-integration.log
+            RC=${PIPESTATUS[0]}
+          fi
+          if [ $RC -eq 0 ] && [ -e net/wireguard/Kconfig ]; then
             echo "status=ok" >> $GITHUB_OUTPUT
             echo "WireGuard integrated (built-in capable)"
           else
             echo "status=failed" >> $GITHUB_OUTPUT
             echo "WireGuard integration failed; will fall back to non-WG config"
             git checkout -- net/Kconfig net/Makefile 2>/dev/null
-            rm -f net/wireguard
+            rm -rf net/wireguard
           fi
           set -e
 
