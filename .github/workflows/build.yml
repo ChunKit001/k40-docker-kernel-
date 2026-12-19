@@ -5,6 +5,10 @@ on:
     branches: [ main ]
     paths:
       - '.github/workflows/build.yml'
+      - 'scripts/patch-modversions.py'
+      - 'docker.config'
+      - 'kernel.config'
+      - 'boot.img.gz'
   workflow_dispatch:
     inputs:
       enable_wireguard:
