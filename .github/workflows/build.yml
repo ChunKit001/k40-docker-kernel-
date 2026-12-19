@@ -135,7 +135,8 @@ jobs:
             sed -i '/^CONFIG_WIREGUARD=/d' arch/arm64/configs/alioth_docker_defconfig
             echo "Removed CONFIG_WIREGUARD (integration not available)"
           fi
-          MK="ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32"
+          # HOSTCFLAGS=-fcommon：Ubuntu 22.04 的 gcc 11 默认 -fno-common，老内核 scripts/dtc 会报 yylloc multiple definition
+          MK="ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 HOSTCFLAGS=-fcommon"
           make O=out $MK alioth_docker_defconfig
           make O=out $MK olddefconfig
           echo "=== 关键选项最终状态 ==="
@@ -152,7 +153,8 @@ jobs:
         run: |
           cd kernel
           export ARCH=arm64 SUBARCH=arm64
-          MK="ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32"
+          # HOSTCFLAGS=-fcommon：Ubuntu 22.04 的 gcc 11 默认 -fno-common，老内核 scripts/dtc 会报 yylloc multiple definition
+          MK="ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 HOSTCFLAGS=-fcommon"
 
           build_kernel() {
             rm -rf out
