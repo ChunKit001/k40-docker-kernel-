@@ -143,7 +143,7 @@ jobs:
           echo "=== 必须保持关闭/不存在的项 ==="
           grep -E 'CONFIG_(MODULE_SIG|MODULE_SIG_FORCE|LOCALVERSION_AUTO|NF_TABLES)' out/.config || true
           echo "=== 版本串校验（必须与真机 vermagic 一致）==="
-          RELEASE="$(make O=out $MK kernelrelease 2>/dev/null | tail -1)"
+          RELEASE="$(make O=out $MK kernelrelease 2>/dev/null | grep -E '^[0-9]+\.[0-9]+' | tail -1)"
           echo "kernel.release=$RELEASE"
           test "$RELEASE" = "4.19.157-perf-g92c089fc2d37"
 
