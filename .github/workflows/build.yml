@@ -97,6 +97,10 @@ jobs:
           python3 ../scripts/patch-modversions.py kernel/module.c
           grep -n -A8 'static int check_version(Elf_Shdr' kernel/module.c | head -14
           echo "Kernel version: $(make kernelversion)"
+          # [修复5] 源码树自带 -Werror=incompatible-pointer-types（clang 10 不会报的旧代码），
+          # clang 12 会在 fs/nfs/read.c 等老代码上直接断编译；KCFLAGS 在 Makefile 里排在
+          # -Werror 之后，用 -Wno-error=... 定向降级（不是全局关 Werror）。
+          echo "KCFLAGS=-Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types" >> $GITHUB_ENV
 
       # ---------- WireGuard（与小米6一致的 jury-rig 回移，失败可降级）----------
       - name: Integrate WireGuard (optional, fault-tolerant)
