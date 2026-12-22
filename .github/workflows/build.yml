@@ -67,42 +67,41 @@ jobs:
           echo "CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-" >> $GITHUB_ENV
 
       # ==========================================================
-      # 差异 2：内核源码
-      #   小米6：sagit-p-oss，4.4.153，与真机版本精确一致
-      #   K40 ：官方只有 alioth-r-oss（4.19.113，Android 11 底包）；
-      #         真机是 HyperOS 1 / Android 13 的 4.19.157-perf-g92c089fc2d37。
-      #         源码版本差 44 个 stable，但 vendor 模块只认 vermagic 字符串，
-      #         所以把 Makefile 的 SUBLEVEL 钉成 157，并用 .scmversion 钉死
-      #         "-g92c089fc2d37"，保证 uname -r / vermagic 与真机逐字节一致。
+      # 差异 2：内核源码（2026-12-23 修正）
+      #   上次用 alioth-r-oss (4.19.113, Android 11) 伪造 SUBLEVEL=157 编译，
+      #   olddefconfig 静默丢掉了 20+ 个真机 4.19.157 的小米专有 Kconfig
+      #   (CONFIG_MIGT / MIHW / MILLET / BINDER_OPT / SF_BINDER /
+      #    ARM64_ERRATUM_1542419 / KUSER_HELPERS ...)，内核与 vendor 模块 ABI
+      #   不匹配，实机刷入后无法启动。
+      #   真机 HyperOS 1 内核实际来自小米 munch-s-oss 分支：
+      #   VERSION=4 PATCHLEVEL=19 SUBLEVEL=157, CONFIG_LOCALVERSION="-perf",
+      #   CONFIG_SF_BINDER=y，与 /proc/config.gz 逐项对应。
+      #   因此改用 munch-s-oss，不再伪造 SUBLEVEL。
       # ==========================================================
-      - name: Clone official MIUI kernel source (alioth-r-oss, 4.19.113)
+      - name: Clone exact matching kernel source (munch-s-oss, 4.19.157)
         run: |
-          git clone --depth=1 -b alioth-r-oss \
+          git clone --depth=1 -b munch-s-oss \
             https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
           cd kernel
-          # [修复1] 4.19 的 Makefile 同样用 python2 的 scripts/gcc-wrapper.py 包 CC，
-          # 直接换成 $(REAL_CC)（我们下面用命令行 CC=$CLANG_BIN 调用，双保险）。
+          grep -nE '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile | head -3
+          grep -q '^SUBLEVEL = 157$' Makefile || { echo "ERROR: expected 4.19.157"; exit 1; }
+          # [修复1] 4.19 的 Makefile 用 python2 的 scripts/gcc-wrapper.py 包 CC，
+          # 直接换成 $(REAL_CC)（命令行也传 CC=$CLANG_BIN，双保险）。
           sed -i 's|^CC[[:space:]]*=.*gcc-wrapper\.py.*|CC = $(REAL_CC)|' Makefile
           grep -n '^CC[[:space:]]*=' Makefile | head -3
-          # [修复2] SUBLEVEL 113 -> 157：只为让版本串与真机一致（vermagic 硬要求）
-          sed -i -E 's/^SUBLEVEL = 113$/SUBLEVEL = 157/' Makefile
-          grep -nE '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile | head -3
-          # [修复3] 版本后缀：真机 4.19.157-perf-g92c089fc2d37
+          # [修复2] 版本后缀：真机 4.19.157-perf-g92c089fc2d37
           # kernel.config 里 CONFIG_LOCALVERSION="-perf" + LOCALVERSION_AUTO=y，
           # .scmversion 让 setlocalversion 直接输出其内容（不受 git 状态影响）。
           printf '%s' '-g92c089fc2d37' > .scmversion
           echo "scmversion content: '$(cat .scmversion)'"
-          # [修复4] 原厂 vendor .ko 的 MODVERSIONS CRC 与公开树永远对不上
-          # （且我们改了 config），跳过 check_version 校验，否则 wlan/audio/exfat 全挂。
+          # [修复3] 原厂 vendor .ko 的 MODVERSIONS CRC 与公开树对不上，
+          # 跳过 check_version 校验，否则 wlan/audio/exfat 全挂。
           python3 ../scripts/patch-modversions.py kernel/module.c
-          # [修复4b] 4.19.113 的 lib/string.c 没有 stpcpy()，clang 12 会把部分 strcpy
-          # 优化成 stpcpy 调用 → tty_io.c: undefined reference to `stpcpy'
+          # [修复4] 幂等补丁：munch-s-oss 4.19.157 已有 stpcpy()，会自动跳过。
           python3 ../scripts/patch-kernel-extras.py .
-          grep -n -A8 'static int check_version(Elf_Shdr' kernel/module.c | head -14
+          grep -n -A4 'static int check_version' kernel/module.c | head -8
           echo "Kernel version: $(make kernelversion)"
-          # [修复5] 源码树自带 -Werror=incompatible-pointer-types（clang 10 不会报的旧代码），
-          # clang 12 会在 fs/nfs/read.c 等老代码上直接断编译；KCFLAGS 在 Makefile 里排在
-          # -Werror 之后，用 -Wno-error=... 定向降级（不是全局关 Werror）。
+          # [修复5] 定向降级 clang 12 对旧代码的 -Werror
           echo "KCFLAGS=-Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types" >> $GITHUB_ENV
 
       # ---------- WireGuard（与小米6一致的 jury-rig 回移，失败可降级）----------
@@ -122,12 +121,16 @@ jobs:
           ../wg-compat/kernel-tree-scripts/jury-rig.sh . 2>&1 | tee ../wg-integration.log
           RC=${PIPESTATUS[0]}
           if [ $RC -eq 0 ] && [ -e net/wireguard/Kconfig ]; then
-            # [差异] 小米6 的 4.4 树没这个问题；alioth 的 CAF 4.19 树 ipv6_stub 还是旧接口
-            # （只有 ipv6_dst_lookup，没有 ipv6_dst_lookup_flow）。上游 compat.h 的版本
-            # 兜底宏只在 < 4.19.119 生效，我们把 SUBLEVEL 钉成 157 后宏不触发，
-            # 所以直接改 socket.c 走旧 API。
-            python3 ../scripts/patch-wg-alioth.py net/wireguard/socket.c 2>&1 | tee -a ../wg-integration.log
-            RC=${PIPESTATUS[0]}
+            # munch-s-oss 4.19.157 已是新 ipv6_stub 接口（ipv6_dst_lookup_flow，
+            # 见 net/ipv6/af_inet6.c:923），不要用 alioth-r-oss 时代的旧 API 补丁。
+            if grep -q 'ipv6_dst_lookup_flow' include/net/ipv6_stubs.h 2>/dev/null || \
+               grep -q '\.ipv6_dst_lookup_flow' net/ipv6/af_inet6.c; then
+              echo "ipv6_stub: new API (ipv6_dst_lookup_flow), no socket.c patch needed"
+            else
+              echo "ipv6_stub: old API, applying socket.c compat patch"
+              python3 ../scripts/patch-wg-alioth.py net/wireguard/socket.c 2>&1 | tee -a ../wg-integration.log
+              RC=${PIPESTATUS[0]}
+            fi
           fi
           if [ $RC -eq 0 ] && [ -e net/wireguard/Kconfig ]; then
             echo "status=ok" >> $GITHUB_OUTPUT
@@ -162,6 +165,18 @@ jobs:
           RELEASE="$(make O=out $MK kernelrelease 2>/dev/null | grep -E '^[0-9]+\.[0-9]+' | tail -1)"
           echo "kernel.release=$RELEASE"
           test "$RELEASE" = "4.19.157-perf-g92c089fc2d37"
+          echo "=== 真机专有选项不得丢失（上次 alioth-r-oss 编译失败的根因）==="
+          for SYM in CONFIG_MIGT CONFIG_MIHW CONFIG_MILLET CONFIG_SF_BINDER \
+                     CONFIG_BINDER_OPT CONFIG_ARM64_ERRATUM_1542419 \
+                     CONFIG_BOOTUP_RECLAIM CONFIG_GENERIC_GETTIMEOFDAY \
+                     CONFIG_HAVE_GENERIC_VDSO CONFIG_KUSER_HELPERS \
+                     CONFIG_MIUI_ZRAM_MEMORY_TRACKING CONFIG_PERF_CRITICAL_RT_TASK; do
+            if ! grep -q "^${SYM}=y$" out/.config; then
+              echo "ERROR: missing stock Kconfig symbol ${SYM}"
+              exit 1
+            fi
+          done
+          echo "ALL stock Xiaomi symbols preserved"
 
       # ---------- 编译内核（WireGuard 编译失败则自动降级重编）----------
       - name: Build kernel
