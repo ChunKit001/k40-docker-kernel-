@@ -117,7 +117,7 @@ jobs:
           # [修复6] 定向降级 clang 12 对旧代码的 -Werror
           echo "KCFLAGS=-Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types" >> $GITHUB_ENV
 
-      # ---------- WireGuard（与小米6一致的 jury-rig 回移，失败可降级）----------
+      # ---------- WireGuard：munch-s-oss 4.19.157 已原生内置 ----------
       - name: Integrate WireGuard (optional, fault-tolerant)
         id: wg
         run: |
@@ -125,6 +125,14 @@ jobs:
           if [ "${{ github.event.inputs.enable_wireguard }}" = "false" ]; then
             echo "WireGuard disabled by input"
             echo "status=skipped" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          # munch-s-oss 4.19.157 原生带 drivers/net/wireguard 与 CONFIG_WIREGUARD，
+          # 不要再回移 wireguard-linux-compat（会与 net/wireguard 和 lib/crypto
+          # 重复定义符号导致链接失败）。直接使用内核自带实现即可。
+          if grep -q '^config WIREGUARD$' kernel/drivers/net/Kconfig; then
+            echo "WireGuard is native in munch-s-oss 4.19.157 (drivers/net/wireguard)"
+            echo "status=native" >> $GITHUB_OUTPUT
             exit 0
           fi
           set +e
@@ -165,7 +173,7 @@ jobs:
           cd kernel
           cp ../kernel.config arch/arm64/configs/alioth_docker_defconfig
           cat ../docker.config >> arch/arm64/configs/alioth_docker_defconfig
-          if [ "${{ steps.wg.outputs.status }}" != "ok" ]; then
+          if [ "${{ steps.wg.outputs.status }}" = "failed" ]; then
             sed -i '/^CONFIG_WIREGUARD=/d' arch/arm64/configs/alioth_docker_defconfig
             echo "Removed CONFIG_WIREGUARD (integration not available)"
           fi
@@ -201,6 +209,7 @@ jobs:
           lost_core=[x for x in CORE if x in miss]
           assert not lost_core, 'lost core ABI symbols: %s' % lost_core
           assert len(miss) <= 10, 'too many stock symbols dropped: %d' % len(miss)
+          assert 'CONFIG_WIREGUARD=y' in built, 'CONFIG_WIREGUARD missing'
           print('CONFIG AUDIT PASS')
           PY
 
