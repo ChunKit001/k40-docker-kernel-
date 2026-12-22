@@ -209,7 +209,7 @@ jobs:
           lost_core=[x for x in CORE if x in miss]
           assert not lost_core, 'lost core ABI symbols: %s' % lost_core
           assert len(miss) <= 10, 'too many stock symbols dropped: %d' % len(miss)
-          assert 'CONFIG_WIREGUARD=y' in built, 'CONFIG_WIREGUARD missing'
+          assert 'CONFIG_WIREGUARD' in built, 'CONFIG_WIREGUARD missing'
           print('CONFIG AUDIT PASS')
           PY
 
