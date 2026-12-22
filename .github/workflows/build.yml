@@ -109,6 +109,11 @@ jobs:
             https://github.com/xxsxiao/K-Nel-Alioth-MIUI.git ../knel
           cp -a ../knel/techpack/display techpack/display
           echo "Transplanted techpack/display: $(find techpack/display -type f | wc -l) files"
+          # [修复5b] 移植来的 msm_drv.c 依赖 K-Nel 的 cpu_lp/perf/prime_mask、
+          # PF_PERF_CRITICAL 与 kthread_run_perf_critical，munch 公开树没有，
+          # 从 K-Nel 同源回移这四处定义（无 BIG/PRIME_CPU_MASK 时回退
+          # cpu_possible_mask，与 K-Nel 的 #else 分支一致）。
+          python3 ../scripts/patch-perf-cpumask.py .
           # [修复6] 定向降级 clang 12 对旧代码的 -Werror
           echo "KCFLAGS=-Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types" >> $GITHUB_ENV
 
