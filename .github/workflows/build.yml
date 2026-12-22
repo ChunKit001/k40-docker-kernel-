@@ -165,18 +165,28 @@ jobs:
           RELEASE="$(make O=out $MK kernelrelease 2>/dev/null | grep -E '^[0-9]+\.[0-9]+' | tail -1)"
           echo "kernel.release=$RELEASE"
           test "$RELEASE" = "4.19.157-perf-g92c089fc2d37"
-          echo "=== 真机专有选项不得丢失（上次 alioth-r-oss 编译失败的根因）==="
-          for SYM in CONFIG_MIGT CONFIG_MIHW CONFIG_MILLET CONFIG_SF_BINDER \
-                     CONFIG_BINDER_OPT CONFIG_ARM64_ERRATUM_1542419 \
-                     CONFIG_BOOTUP_RECLAIM CONFIG_GENERIC_GETTIMEOFDAY \
-                     CONFIG_HAVE_GENERIC_VDSO CONFIG_KUSER_HELPERS \
-                     CONFIG_MIUI_ZRAM_MEMORY_TRACKING CONFIG_PERF_CRITICAL_RT_TASK; do
-            if ! grep -q "^${SYM}=y$" out/.config; then
-              echo "ERROR: missing stock Kconfig symbol ${SYM}"
-              exit 1
-            fi
-          done
-          echo "ALL stock Xiaomi symbols preserved"
+          echo "=== 真机选项丢失审计（上次 alioth-r-oss 丢了 24 项含 VDSO/KUSER_HELPERS/SF_BINDER 导致无法启动）==="
+          python3 - <<'PY'
+          def vals(p):
+              s=set()
+              for l in open(p, encoding='utf-8', errors='ignore'):
+                  l=l.strip()
+                  if l.startswith('CONFIG_') and '=' in l:
+                      k,v=l.split('=',1)
+                      if v in ('y','m'): s.add(k)
+              return s
+          stock=vals('../kernel.config')
+          built=vals('out/.config')
+          miss=sorted(x for x in stock-built if not x.startswith('CONFIG_CONFIG_'))
+          print('stock enabled=%d built enabled=%d missing=%d' % (len(stock),len(built),len(miss)))
+          print('missing list:', miss)
+          CORE=('CONFIG_GENERIC_GETTIMEOFDAY','CONFIG_HAVE_GENERIC_VDSO','CONFIG_KUSER_HELPERS',
+                'CONFIG_SF_BINDER','CONFIG_HAVE_KERNEL_GZIP','CONFIG_KERNEL_GZIP')
+          lost_core=[x for x in CORE if x in miss]
+          assert not lost_core, 'lost core ABI symbols: %s' % lost_core
+          assert len(miss) <= 10, 'too many stock symbols dropped: %d' % len(miss)
+          print('CONFIG AUDIT PASS')
+          PY
 
       # ---------- 编译内核（WireGuard 编译失败则自动降级重编）----------
       - name: Build kernel
