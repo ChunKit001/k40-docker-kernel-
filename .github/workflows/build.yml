@@ -101,7 +101,15 @@ jobs:
           python3 ../scripts/patch-kernel-extras.py .
           grep -n -A4 'static int check_version' kernel/module.c | head -8
           echo "Kernel version: $(make kernelversion)"
-          # [修复5] 定向降级 clang 12 对旧代码的 -Werror
+          # [修复5] 小米 munch-s-oss 公开树遗漏了 techpack/display（dsi_display.c 等），
+          # 导致 drivers/gpu/drm/drm_sysfs.c 的 18 个 dsi_display_* 符号无法链接。
+          # 从同机型 K-Nel-Alioth (hyper-2) 树补齐显示驱动；其 Makefile 按
+          # CONFIG_ARCH_KONA=y 自动加载 konadisp.conf，无需改 Kconfig。
+          git clone --depth=1 -b hyper-2 \
+            https://github.com/xxsxiao/K-Nel-Alioth-MIUI.git ../knel
+          cp -a ../knel/techpack/display techpack/display
+          echo "Transplanted techpack/display: $(find techpack/display -type f | wc -l) files"
+          # [修复6] 定向降级 clang 12 对旧代码的 -Werror
           echo "KCFLAGS=-Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types" >> $GITHUB_ENV
 
       # ---------- WireGuard（与小米6一致的 jury-rig 回移，失败可降级）----------
@@ -126,6 +134,9 @@ jobs:
             if grep -q 'ipv6_dst_lookup_flow' include/net/ipv6_stubs.h 2>/dev/null || \
                grep -q '\.ipv6_dst_lookup_flow' net/ipv6/af_inet6.c; then
               echo "ipv6_stub: new API (ipv6_dst_lookup_flow), no socket.c patch needed"
+              # munch-s-oss 4.19.157 回移了 compat.h 为 <5.3 定义的两个 helper
+              python3 ../scripts/patch-wg-munch.py net/wireguard/compat/compat.h 2>&1 | tee -a ../wg-integration.log
+              RC=${PIPESTATUS[0]}
             else
               echo "ipv6_stub: old API, applying socket.c compat patch"
               python3 ../scripts/patch-wg-alioth.py net/wireguard/socket.c 2>&1 | tee -a ../wg-integration.log
