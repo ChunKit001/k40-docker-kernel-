@@ -1,29 +1,36 @@
-name: Build K40 (alioth) Docker Kernel
+name: Build K40 (alioth) Docker+WireGuard Kernel (K-Nel base)
+
+# 2026-12-23 重建：
+#   放弃 "munch-s-oss + 移植 techpack/display" 的自拼树（v6 刷入后静默不启动，无任何日志）。
+#   改用社区已验证可在 K40 MIUI/HyperOS 上启动的 K-Nel Alioth 内核（hyper-2）：
+#     - base: LeviMarvin/kernel_xiaomi_alioth (4.19.280, CLO/ACK + 小米驱动)
+#     - K-Nel 追加: LXC/Docker 支持 (CONFIG_DOCKER*)、WireGuard、kernel extras
+#     - 工具链: ThankYouMario/android_prebuilts_clang-standalone (LLVM=1, LLVM_IAS=1)
+#   打包沿用 K-Nel 方式：boot.img(原厂+Magisk ramdisk) 里替换 kernel=Image，
+#   并追加 kernel_dtb=所有 qcom dtb 拼接（magiskboot 会把它接在 kernel 后面并计入 kernel_size）。
 
 on:
   push:
     branches: [ main ]
     paths:
       - '.github/workflows/build.yml'
-      - 'scripts/**'
-      - 'docker.config'
-      - 'kernel.config'
+      - 'scripts/verify_knel_build.py'
       - 'boot.img.gz'
   workflow_dispatch:
-    inputs:
-      enable_wireguard:
-        description: '尝试集成 WireGuard（失败会自动降级跳过）'
-        type: boolean
-        default: true
 
 permissions:
   contents: read
+
+env:
+  KNEL_SHA: 8015d54deddeae4170076066c93ed8a1db8df8a8
+  KNEL_BRANCH: hyper-2
+  KNEL_REPO: https://github.com/xxsxiao/K-Nel-Alioth-MIUI.git
 
 jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout repo (kernel.config / docker.config / boot.img.gz)
+      - name: Checkout repo (boot.img.gz base)
         uses: actions/checkout@v4
 
       - name: Install dependencies
@@ -31,303 +38,124 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libelf-dev \
             libssl-dev liblz4-tool curl wget git zip unzip python3 xz-utils \
-            cpio device-tree-compiler
+            cpio ccache device-tree-compiler rsync
 
-      # ==========================================================
-      # 差异 1：工具链
-      #   小米6：gcc 4.9（4.4 内核，真机就是 gcc 编的）
-      #   K40 ：真机是 clang 10.0.7 for Android NDK + GNU binutils 2.27
-      #         （/proc/version 实测）。该 NDK clang 无公开下载，改用
-      #         LineageOS 20 的 AOSP clang 12.0.5 编译 4.19；
-      #         4.19 Makefile 对 clang 固定加 -no-integrated-as，汇编/链接
-      #         仍走下面的 GNU binutils 2.27（LineageOS gcc-4.9 预编译包），
-      #         与真机的 clang+GNU ld 结构一致。
-      #         注意：clang 版本不进入 vermagic，不影响 vendor 模块加载。
-      # ==========================================================
-      - name: Clone clang 12.0.5 toolchain
+      - name: Add 4G swap (kernel build needs it)
         run: |
-          git clone --depth=1 \
-            https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git clang-prebuilt
-          test -x clang-prebuilt/bin/clang
-          ./clang-prebuilt/bin/clang --version | head -2
-          echo "CLANG_BIN=$GITHUB_WORKSPACE/clang-prebuilt/bin/clang" >> $GITHUB_ENV
+          sudo fallocate -l 4G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
 
-      - name: Clone GNU binutils 2.27 toolchain (gcc 4.9 prebuilts)
+      - name: Get standalone clang toolchain (same as K-Nel)
         run: |
-          git clone --depth=1 \
-            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9.git \
-            gcc64
-          git clone --depth=1 \
-            https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_arm_arm-linux-androideabi-4.9.git \
-            gcc32
-          test -x gcc64/bin/aarch64-linux-android-gcc
-          test -x gcc32/bin/arm-linux-androideabi-gcc
-          $GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-ld --version | head -1
-          echo "CROSS_COMPILE=$GITHUB_WORKSPACE/gcc64/bin/aarch64-linux-android-" >> $GITHUB_ENV
-          echo "CROSS_COMPILE_ARM32=$GITHUB_WORKSPACE/gcc32/bin/arm-linux-androideabi-" >> $GITHUB_ENV
+          git clone -q --depth 1 https://gitlab.com/ThankYouMario/android_prebuilts_clang-standalone.git toolchain
+          ls toolchain/bin | head -20
+          toolchain/bin/clang --version | head -2
 
-      # ==========================================================
-      # 差异 2：内核源码（2026-12-23 修正）
-      #   上次用 alioth-r-oss (4.19.113, Android 11) 伪造 SUBLEVEL=157 编译，
-      #   olddefconfig 静默丢掉了 20+ 个真机 4.19.157 的小米专有 Kconfig
-      #   (CONFIG_MIGT / MIHW / MILLET / BINDER_OPT / SF_BINDER /
-      #    ARM64_ERRATUM_1542419 / KUSER_HELPERS ...)，内核与 vendor 模块 ABI
-      #   不匹配，实机刷入后无法启动。
-      #   真机 HyperOS 1 内核实际来自小米 munch-s-oss 分支：
-      #   VERSION=4 PATCHLEVEL=19 SUBLEVEL=157, CONFIG_LOCALVERSION="-perf",
-      #   CONFIG_SF_BINDER=y，与 /proc/config.gz 逐项对应。
-      #   因此改用 munch-s-oss，不再伪造 SUBLEVEL。
-      # ==========================================================
-      - name: Clone exact matching kernel source (munch-s-oss, 4.19.157)
+      - name: Clone K-Nel Alioth kernel source (pinned commit)
         run: |
-          git clone --depth=1 -b munch-s-oss \
-            https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+          git clone --depth=1 -b "$KNEL_BRANCH" --single-branch "$KNEL_REPO" kernel
           cd kernel
+          GOT=$(git rev-parse HEAD)
+          echo "cloned HEAD=$GOT"
+          if [ "$GOT" != "$KNEL_SHA" ]; then
+            echo "branch head moved, fetching pinned commit $KNEL_SHA"
+            git fetch --depth=1 origin "$KNEL_SHA"
+            git checkout -q FETCH_HEAD
+          fi
+          git log -1 --oneline
           grep -nE '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile | head -3
-          grep -q '^SUBLEVEL = 157$' Makefile || { echo "ERROR: expected 4.19.157"; exit 1; }
-          # [修复1] 4.19 的 Makefile 用 python2 的 scripts/gcc-wrapper.py 包 CC，
-          # 直接换成 $(REAL_CC)（命令行也传 CC=$CLANG_BIN，双保险）。
-          sed -i 's|^CC[[:space:]]*=.*gcc-wrapper\.py.*|CC = $(REAL_CC)|' Makefile
-          grep -n '^CC[[:space:]]*=' Makefile | head -3
-          # [修复2] 版本后缀：真机 4.19.157-perf-g92c089fc2d37
-          # kernel.config 里 CONFIG_LOCALVERSION="-perf" + LOCALVERSION_AUTO=y，
-          # .scmversion 让 setlocalversion 直接输出其内容（不受 git 状态影响）。
-          printf '%s' '-g92c089fc2d37' > .scmversion
-          echo "scmversion content: '$(cat .scmversion)'"
-          # [修复3] 原厂 vendor .ko 的 MODVERSIONS CRC 与公开树对不上，
-          # 跳过 check_version 校验，否则 wlan/audio/exfat 全挂。
-          python3 ../scripts/patch-modversions.py kernel/module.c
-          # [修复4] 幂等补丁：munch-s-oss 4.19.157 已有 stpcpy()，会自动跳过。
-          python3 ../scripts/patch-kernel-extras.py .
-          grep -n -A4 'static int check_version' kernel/module.c | head -8
-          echo "Kernel version: $(make kernelversion)"
-          # [修复5] 小米 munch-s-oss 公开树遗漏了 techpack/display（dsi_display.c 等），
-          # 导致 drivers/gpu/drm/drm_sysfs.c 的 18 个 dsi_display_* 符号无法链接。
-          # 从同机型 K-Nel-Alioth (hyper-2) 树补齐显示驱动；其 Makefile 按
-          # CONFIG_ARCH_KONA=y 自动加载 konadisp.conf，无需改 Kconfig。
-          git clone --depth=1 -b hyper-2 \
-            https://github.com/xxsxiao/K-Nel-Alioth-MIUI.git ../knel
-          cp -a ../knel/techpack/display techpack/display
-          echo "Transplanted techpack/display: $(find techpack/display -type f | wc -l) files"
-          # [修复5b] 移植来的 msm_drv.c 依赖 K-Nel 的 cpu_lp/perf/prime_mask、
-          # PF_PERF_CRITICAL 与 kthread_run_perf_critical，munch 公开树没有，
-          # 从 K-Nel 同源回移这四处定义（无 BIG/PRIME_CPU_MASK 时回退
-          # cpu_possible_mask，与 K-Nel 的 #else 分支一致）。
-          python3 ../scripts/patch-perf-cpumask.py .
-          # [修复6] 定向降级 clang 12 对旧代码的 -Werror
-          echo "KCFLAGS=-Wno-error=incompatible-function-pointer-types -Wno-error=incompatible-pointer-types" >> $GITHUB_ENV
 
-      # ---------- WireGuard：munch-s-oss 4.19.157 已原生内置 ----------
-      - name: Integrate WireGuard (optional, fault-tolerant)
-        id: wg
+      - name: Configure kernel (K-Nel defconfig)
         run: |
-          cd $GITHUB_WORKSPACE
-          if [ "${{ github.event.inputs.enable_wireguard }}" = "false" ]; then
-            echo "WireGuard disabled by input"
-            echo "status=skipped" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          # munch-s-oss 4.19.157 原生带 drivers/net/wireguard 与 CONFIG_WIREGUARD，
-          # 不要再回移 wireguard-linux-compat（会与 net/wireguard 和 lib/crypto
-          # 重复定义符号导致链接失败）。直接使用内核自带实现即可。
-          if grep -q '^config WIREGUARD$' kernel/drivers/net/Kconfig; then
-            echo "WireGuard is native in munch-s-oss 4.19.157 (drivers/net/wireguard)"
-            echo "status=native" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          set +e
-          git clone --depth=1 \
-            https://github.com/WireGuard/wireguard-linux-compat.git wg-compat
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/toolchain/lib64:$LD_LIBRARY_PATH"
+          echo "$GITHUB_WORKSPACE/toolchain/bin" >> $GITHUB_PATH
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/toolchain/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
           cd kernel
-          ../wg-compat/kernel-tree-scripts/jury-rig.sh . 2>&1 | tee ../wg-integration.log
-          RC=${PIPESTATUS[0]}
-          if [ $RC -eq 0 ] && [ -e net/wireguard/Kconfig ]; then
-            # munch-s-oss 4.19.157 已是新 ipv6_stub 接口（ipv6_dst_lookup_flow，
-            # 见 net/ipv6/af_inet6.c:923），不要用 alioth-r-oss 时代的旧 API 补丁。
-            if grep -q 'ipv6_dst_lookup_flow' include/net/ipv6_stubs.h 2>/dev/null || \
-               grep -q '\.ipv6_dst_lookup_flow' net/ipv6/af_inet6.c; then
-              echo "ipv6_stub: new API (ipv6_dst_lookup_flow), no socket.c patch needed"
-              # munch-s-oss 4.19.157 回移了 compat.h 为 <5.3 定义的两个 helper
-              python3 ../scripts/patch-wg-munch.py net/wireguard/compat/compat.h 2>&1 | tee -a ../wg-integration.log
-              RC=${PIPESTATUS[0]}
-            else
-              echo "ipv6_stub: old API, applying socket.c compat patch"
-              python3 ../scripts/patch-wg-alioth.py net/wireguard/socket.c 2>&1 | tee -a ../wg-integration.log
-              RC=${PIPESTATUS[0]}
-            fi
-          fi
-          if [ $RC -eq 0 ] && [ -e net/wireguard/Kconfig ]; then
-            echo "status=ok" >> $GITHUB_OUTPUT
-            echo "WireGuard integrated (built-in capable)"
-          else
-            echo "status=failed" >> $GITHUB_OUTPUT
-            echo "WireGuard integration failed; will fall back to non-WG config"
-            git checkout -- net/Kconfig net/Makefile 2>/dev/null
-            rm -rf net/wireguard
-          fi
-          set -e
+          make O=out alioth_k-nel_defconfig
+          echo "=== docker/wireguard key options after olddefconfig ==="
+          grep -E '^CONFIG_(WIREGUARD|DOCKER|DOCKER_OVERLAY_FS|PID_NS|IPC_NS|UTS_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|OVERLAY_FS|POSIX_MQUEUE|VETH|BRIDGE|NF_NAT|IP_NF_NAT|MODVERSIONS|LOCALVERSION)=' out/.config || true
 
-      # ---------- 合并配置：真机 config.gz 为基线 + docker.config 覆盖 ----------
-      - name: Prepare final config
-        run: |
-          cd kernel
-          cp ../kernel.config arch/arm64/configs/alioth_docker_defconfig
-          cat ../docker.config >> arch/arm64/configs/alioth_docker_defconfig
-          if [ "${{ steps.wg.outputs.status }}" = "failed" ]; then
-            sed -i '/^CONFIG_WIREGUARD=/d' arch/arm64/configs/alioth_docker_defconfig
-            echo "Removed CONFIG_WIREGUARD (integration not available)"
-          fi
-          # HOSTCFLAGS=-fcommon：Ubuntu 22.04 的 gcc 11 默认 -fno-common，老内核 scripts/dtc 会报 yylloc multiple definition
-          MK="ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 HOSTCFLAGS=-fcommon"
-          make O=out $MK alioth_docker_defconfig
-          make O=out $MK olddefconfig
-          echo "=== 关键选项最终状态 ==="
-          grep -E '^CONFIG_(PID_NS|IPC_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|POSIX_MQUEUE|DEVPTS_MULTIPLE_INSTANCES|BRIDGE_NETFILTER|NETFILTER_XT_MATCH_ADDRTYPE|IP6_NF_NAT|OVERLAY_FS|MEMCG|MODVERSIONS|WIREGUARD|LOCALVERSION)=' out/.config || true
-          echo "=== 必须保持关闭/不存在的项 ==="
-          grep -E 'CONFIG_(MODULE_SIG|MODULE_SIG_FORCE|LOCALVERSION_AUTO|NF_TABLES)' out/.config || true
-          echo "=== 版本串校验（必须与真机 vermagic 一致）==="
-          RELEASE="$(make O=out $MK kernelrelease 2>/dev/null | grep -E '^[0-9]+\.[0-9]+' | tail -1)"
-          echo "kernel.release=$RELEASE"
-          test "$RELEASE" = "4.19.157-perf-g92c089fc2d37"
-          echo "=== 真机选项丢失审计（上次 alioth-r-oss 丢了 24 项含 VDSO/KUSER_HELPERS/SF_BINDER 导致无法启动）==="
-          python3 - <<'PY'
-          def vals(p):
-              s=set()
-              for l in open(p, encoding='utf-8', errors='ignore'):
-                  l=l.strip()
-                  if l.startswith('CONFIG_') and '=' in l:
-                      k,v=l.split('=',1)
-                      if v in ('y','m'): s.add(k)
-              return s
-          stock=vals('../kernel.config')
-          built=vals('out/.config')
-          miss=sorted(x for x in stock-built if not x.startswith('CONFIG_CONFIG_'))
-          print('stock enabled=%d built enabled=%d missing=%d' % (len(stock),len(built),len(miss)))
-          print('missing list:', miss)
-          CORE=('CONFIG_GENERIC_GETTIMEOFDAY','CONFIG_HAVE_GENERIC_VDSO','CONFIG_KUSER_HELPERS',
-                'CONFIG_SF_BINDER','CONFIG_HAVE_KERNEL_GZIP','CONFIG_KERNEL_GZIP')
-          lost_core=[x for x in CORE if x in miss]
-          assert not lost_core, 'lost core ABI symbols: %s' % lost_core
-          assert len(miss) <= 10, 'too many stock symbols dropped: %d' % len(miss)
-          assert 'CONFIG_WIREGUARD' in built, 'CONFIG_WIREGUARD missing'
-          print('CONFIG AUDIT PASS')
-          PY
-
-      # ---------- 编译内核（WireGuard 编译失败则自动降级重编）----------
       - name: Build kernel
         run: |
-          cd kernel
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/toolchain/lib64:$LD_LIBRARY_PATH"
           export ARCH=arm64 SUBARCH=arm64
-          # HOSTCFLAGS=-fcommon：Ubuntu 22.04 的 gcc 11 默认 -fno-common，老内核 scripts/dtc 会报 yylloc multiple definition
-          MK="ARCH=arm64 CC=$CLANG_BIN CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=$CROSS_COMPILE CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 HOSTCFLAGS=-fcommon"
+          export CC=clang
+          export LLVM=1
+          export LLVM_IAS=1
+          export CLANG_TRIPLE="aarch64-linux-gnu-"
+          export CROSS_COMPILE="aarch64-linux-gnu-"
+          export CROSS_COMPILE_COMPAT="arm-linux-gnueabi-"
+          export KBUILD_BUILD_HOST=Github-Action
+          export KBUILD_BUILD_USER=workbuddy
+          cd kernel
+          make -j"$(nproc --all)" O=out CC="ccache clang" HOSTCC="ccache gcc" HOSTCXX="ccache g++" 2>&1 | tee build.log
+          ls -l out/arch/arm64/boot/Image
 
-          build_kernel() {
-            rm -rf out
-            make O=out $MK alioth_docker_defconfig >/dev/null
-            make O=out $MK olddefconfig >/dev/null
-            make O=out $MK -j$(nproc) 2>&1 | tee build.log
-            return ${PIPESTATUS[0]}
-          }
-
-          check_image() {
-            IMG=out/arch/arm64/boot/Image
-            [ -f "$IMG" ] || { echo "ERROR: $IMG missing"; return 1; }
-            ls -l "$IMG"
-            # arm64 Image 头部在偏移 0x38 处必须是 magic "ARM\x64"
-            [ "$(python3 -c "print(open('$IMG','rb').read(64)[0x38:0x3c].decode('latin1'))")" = "ARMd" ] \
-              || { echo "ERROR: $IMG is not a raw arm64 Image"; return 1; }
-          }
-
-          if build_kernel; then
-            check_image
-            echo "BUILD_OK=1" >> $GITHUB_ENV
-            exit 0
-          fi
-
-          if [ "${{ steps.wg.outputs.status }}" = "ok" ]; then
-            echo "Build failed with WireGuard; retrying WITHOUT WireGuard (fallback)"
-            sed -i '/^CONFIG_WIREGUARD=/d' arch/arm64/configs/alioth_docker_defconfig
-            echo "BUILD_WG_FALLBACK=1" >> $GITHUB_ENV
-            if build_kernel; then
-              check_image
-              echo "BUILD_OK=1" >> $GITHUB_ENV
-              exit 0
-            fi
-          fi
-
-          echo "ERROR: kernel build failed even after fallback"
-          exit 1
-
-      # ---------- magiskboot：从 Magisk APK 提取 x86_64 静态二进制 ----------
-      - name: Get magiskboot
+      - name: Build dtb blob + static verification
         run: |
           cd $GITHUB_WORKSPACE
-          curl -sL -o magisk.apk \
-            https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+          DTS=out/arch/arm64/boot/dts/vendor/qcom
+          find kernel/$DTS/ -name '*.dtb' -exec cat {} + > dtb
+          ls -l dtb
+          python3 scripts/verify_knel_build.py
+
+      - name: Repack boot image (base boot.img + K-Nel Image + dtb)
+        run: |
+          set -e
+          cd $GITHUB_WORKSPACE
+          gunzip -c boot.img.gz > boot.img
+          echo "base MD5: $(md5sum boot.img | cut -d' ' -f1) (expect aa7e8a6c99ce8de582a8dfd677f43d02)"
+          test "$(md5sum boot.img | cut -d' ' -f1)" = "aa7e8a6c99ce8de582a8dfd677f43d02"
+          curl -sL -o magisk.apk https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
           unzip -o -j magisk.apk 'lib/x86_64/libmagiskboot.so' -d . >/dev/null
           mv libmagiskboot.so magiskboot
           chmod +x magiskboot
           ./magiskboot 2>&1 | head -1 || true
-
-      # ==========================================================
-      # 差异 3：boot 镜像结构
-      #   小米6：boot header v0，kernel = Image.gz-dtb（gzip 内核 + 追加 dtb），
-      #          需要用 split-gz-dtb.py 拆成 kernel + kernel_dtb 再 repack。
-      #   K40 ：boot header v3，kernel = 未压缩的 ARM64 Image，ramdisk = gzip，
-      #          dtb 不在 boot 里（在 dtbo / vendor_boot 分区），
-      #          所以直接把 out/arch/arm64/boot/Image 放进 kernel 即可，无需拆分。
-      #          boot 分区末尾的 AVB vbmeta/footer 已被裁掉（已解锁 BL 不校验），
-      #          仓库里的 boot.img.gz 是 70705152 字节的纯 boot 镜像。
-      #   ramdisk 含 Magisk 30.7（.backup/ 与 overlay.d/sbin/magisk.xz），
-      #   repack 只换 kernel，root 自动保留。
-      # ==========================================================
-      - name: Repack boot.img (keep Magisk ramdisk)
-        run: |
-          cd $GITHUB_WORKSPACE
-          echo "=== 解压设备 boot 备份 ==="
-          gunzip -c boot.img.gz > boot.img
-          echo "MD5: $(md5sum boot.img | cut -d' ' -f1)  (期望 aa7e8a6c99ce8de582a8dfd677f43d02)"
-          test "$(md5sum boot.img | cut -d' ' -f1)" = "aa7e8a6c99ce8de582a8dfd677f43d02"
           mkdir -p repack && cd repack
           cp ../boot.img .
           ../magiskboot unpack boot.img 2>&1 | tee unpack.log
-          echo "=== 解包产物 ==="
           ls -l
-          if [ -f kernel_dtb ]; then
-            echo "ERROR: 意外出现 kernel_dtb，K40 的 boot v3 不应带 dtb" && exit 1
-          fi
-          [ -f kernel ] || { echo "ERROR: unpack 后没有 kernel" && exit 1; }
-          # 只替换内核本体：未压缩的 arm64 Image
           cp ../kernel/out/arch/arm64/boot/Image kernel
-          ls -l kernel ../kernel/out/arch/arm64/boot/Image
-          echo "=== ramdisk 中的 Magisk 痕迹 ==="
-          ../magiskboot cpio ramdisk.cpio 'ls' 2>/dev/null | grep -iE 'magisk|\.backup' | head -8 || true
+          cp ../dtb kernel_dtb
           ../magiskboot repack boot.img ../boot-docker.img 2>&1 | tee repack.log
           cd ..
-          echo "=== 最终产物 ==="
-          ls -lh boot-docker.img
-          echo "MD5: $(md5sum boot-docker.img | cut -d' ' -f1)"
+          cp kernel/out/arch/arm64/boot/Image Image
+          ls -l boot-docker.img Image dtb
           python3 - <<'PY'
           import struct, os
-          new = os.path.getsize('kernel/out/arch/arm64/boot/Image')
-          with open('boot-docker.img','rb') as f:
-              h = f.read(4096)
-          ksize, rsize, osver, hsize = struct.unpack('<4I', h[8:24])
-          print('repacked header_version=%d kernel_size=%d ramdisk_size=%d' % (struct.unpack('<I', h[40:44])[0], ksize, rsize))
-          print('new Image size=%d, kernel_size matches=%s, ramdisk unchanged=%s' % (new, ksize == new, rsize == 20119080))
-          assert ksize == new and rsize == 20119080, 'repacked image check failed'
+          img = os.path.getsize('Image')
+          dtb = os.path.getsize('dtb')
+          d = open('boot-docker.img', 'rb').read(4096)
+          ksize, rsize, osver, hsize = struct.unpack('<4I', d[8:24])
+          hv = struct.unpack('<I', d[40:44])[0]
+          print(f"boot hdr_ver={hv} kernel_size={ksize} ramdisk_size={rsize}")
+          print(f"Image={img} dtb={dtb} Image+dtb={img+dtb}")
+          assert d[:8] == b'ANDROID!'
+          assert hv == 3
+          assert ksize == img + dtb, 'kernel_size must equal Image+dtb'
+          assert rsize == 20119080, 'ramdisk size changed!'
+          k = open('boot-docker.img','rb').read(4096 + ksize + 64)
+          print("first Image bytes @4096:", k[4096:4096+16].hex(), "magic@0x38:", k[4096+0x38:4096+0x3c])
+          assert k[4096+0x38:4096+0x3c] == b'ARMd'
+          assert k[4096+img:4096+img+4] == b'\xd0\x0d\xfe\xed', 'dtb not appended right after Image'
+          print("BOOT IMAGE STRUCTURE PASS")
           PY
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: k40-docker-boot
+          name: k40-knel-docker-boot
           include-hidden-files: true
           path: |
             boot-docker.img
+            Image
+            dtb
+            kernel/out/.config
             repack/unpack.log
             repack/repack.log
-            kernel/out/.config
-            kernel/out/include/config/kernel.release
-            wg-integration.log
           if-no-files-found: error
