@@ -15,6 +15,8 @@ on:
     paths:
       - '.github/workflows/build.yml'
       - 'scripts/verify_knel_build.py'
+      - 'scripts/verify_knel_config.py'
+      - 'scripts/vintf_matrix5_419.json'
       - 'boot.img.gz'
   workflow_dispatch:
 
@@ -84,6 +86,21 @@ jobs:
           echo "$GITHUB_WORKSPACE/toolchain/bin" >> $GITHUB_PATH
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/toolchain/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
           cd kernel
+          # 0) K-Nel 的 utils/docker/Kconfig 里 CONFIG_DOCKER 会 select RT_GROUP_SCHED 和 FHANDLE。
+          #    Kconfig 中 select 的优先级高于 .config 里的 "is not set"，所以必须先把这两条
+          #    select 从 Kconfig 去掉（已用 diag workflow 实证：不去掉时 olddefconfig 会拉回 y）。
+          #    官方 HyperOS VINTF level-5 矩阵要求这两项为 n，与 scripts/config -d 无关。
+          python3 - <<'PY'
+          import re
+          p = 'utils/docker/Kconfig'
+          s = open(p, encoding='utf-8').read()
+          s2 = re.sub(r'(?m)^([ \t]*)select (RT_GROUP_SCHED|FHANDLE)\b.*$',
+                      r'\1# [VINTF parity] disabled: select \2 (framework matrix level 5 requires n)', s)
+          assert s2 != s, 'select RT_GROUP_SCHED/FHANDLE not found in utils/docker/Kconfig'
+          open(p, 'w', encoding='utf-8').write(s2)
+          print('patched utils/docker/Kconfig')
+          PY
+          grep -nE 'RT_GROUP_SCHED|FHANDLE' utils/docker/Kconfig
           make O=out alioth_k-nel_defconfig
           # 1) 补齐 K-Nel defconfig 未显式列出、但 Docker 需要的项（依赖均已满足）
           ./scripts/config --file out/.config \
@@ -100,6 +117,8 @@ jobs:
           grep -E '^#? ?CONFIG_(WIREGUARD|DOCKER|DOCKER_OVERLAY_FS|PID_NS|IPC_NS|UTS_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|CGROUP_SCHED|OVERLAY_FS|POSIX_MQUEUE|VETH|BRIDGE|BRIDGE_NETFILTER|NF_NAT|IP_NF_NAT|MODVERSIONS|LOCALVERSION)[= ]' out/.config || true
           echo "=== vintf-forbidden options (must be 'is not set') ==="
           grep -E '^(# )?CONFIG_(FHANDLE|IP6_NF_NAT|RT_GROUP_SCHED|VHOST|VHOST_NET)([= ]| is not set)' out/.config || true
+          echo "=== full config verification (docker/wireguard + VINTF level-5), fast fail ==="
+          python3 ../scripts/verify_knel_config.py out/.config
 
       - name: Build kernel
         run: |
