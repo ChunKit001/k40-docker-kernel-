@@ -38,7 +38,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libelf-dev \
             libssl-dev liblz4-tool curl wget git zip unzip python3 xz-utils \
-            cpio ccache device-tree-compiler rsync
+            cpio ccache device-tree-compiler rsync python2
+          python2 --version 2>&1 | head -1 || true
 
       - name: Add 4G swap (kernel build needs it)
         run: |
