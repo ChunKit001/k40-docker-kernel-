@@ -77,14 +77,20 @@ jobs:
 
       - name: Configure kernel (K-Nel defconfig)
         run: |
+          export ARCH=arm64 SUBARCH=arm64
           export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
           export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/toolchain/lib64:$LD_LIBRARY_PATH"
           echo "$GITHUB_WORKSPACE/toolchain/bin" >> $GITHUB_PATH
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/toolchain/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
           cd kernel
           make O=out alioth_k-nel_defconfig
+          # 补齐 K-Nel defconfig 未显式列出、但 Docker 需要的项（依赖均已满足）
+          ./scripts/config --file out/.config \
+            -e CGROUP_SCHED -e BRIDGE_NETFILTER -e IP6_NF_NAT
+          make O=out olddefconfig
+          test -s out/.config
           echo "=== docker/wireguard key options after olddefconfig ==="
-          grep -E '^CONFIG_(WIREGUARD|DOCKER|DOCKER_OVERLAY_FS|PID_NS|IPC_NS|UTS_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|OVERLAY_FS|POSIX_MQUEUE|VETH|BRIDGE|NF_NAT|IP_NF_NAT|MODVERSIONS|LOCALVERSION)=' out/.config || true
+          grep -E '^#? ?CONFIG_(WIREGUARD|DOCKER|DOCKER_OVERLAY_FS|PID_NS|IPC_NS|UTS_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|OVERLAY_FS|POSIX_MQUEUE|VETH|BRIDGE|NF_NAT|IP_NF_NAT|MODVERSIONS|LOCALVERSION)[= ]' out/.config || true
 
       - name: Build kernel
         run: |
