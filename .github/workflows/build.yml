@@ -85,13 +85,21 @@ jobs:
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/toolchain/lib64:$LD_LIBRARY_PATH" >> $GITHUB_ENV
           cd kernel
           make O=out alioth_k-nel_defconfig
-          # 补齐 K-Nel defconfig 未显式列出、但 Docker 需要的项（依赖均已满足）
+          # 1) 补齐 K-Nel defconfig 未显式列出、但 Docker 需要的项（依赖均已满足）
           ./scripts/config --file out/.config \
-            -e CGROUP_SCHED -e BRIDGE_NETFILTER -e IP6_NF_NAT
+            -e CGROUP_SCHED -e BRIDGE_NETFILTER
+          # 2) 关闭与官方 HyperOS VINTF level-5 内核要求冲突的项：
+          #    framework compatibility_matrix.5 (4.19.110) 要求 FHANDLE / IP6_NF_NAT /
+          #    RT_GROUP_SCHED / VHOST 均为 n；否则 Build.isBuildConsistent() 为 false，
+          #    开机弹“您的设备内部出现了问题”。VHOST_NET 会 select VHOST，一并关闭。
+          ./scripts/config --file out/.config \
+            -d FHANDLE -d IP6_NF_NAT -d RT_GROUP_SCHED -d VHOST_NET -d VHOST
           make O=out olddefconfig
           test -s out/.config
           echo "=== docker/wireguard key options after olddefconfig ==="
-          grep -E '^#? ?CONFIG_(WIREGUARD|DOCKER|DOCKER_OVERLAY_FS|PID_NS|IPC_NS|UTS_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|OVERLAY_FS|POSIX_MQUEUE|VETH|BRIDGE|NF_NAT|IP_NF_NAT|MODVERSIONS|LOCALVERSION)[= ]' out/.config || true
+          grep -E '^#? ?CONFIG_(WIREGUARD|DOCKER|DOCKER_OVERLAY_FS|PID_NS|IPC_NS|UTS_NS|USER_NS|CGROUP_DEVICE|CGROUP_PIDS|CGROUP_SCHED|OVERLAY_FS|POSIX_MQUEUE|VETH|BRIDGE|BRIDGE_NETFILTER|NF_NAT|IP_NF_NAT|MODVERSIONS|LOCALVERSION)[= ]' out/.config || true
+          echo "=== vintf-forbidden options (must be 'is not set') ==="
+          grep -E '^(# )?CONFIG_(FHANDLE|IP6_NF_NAT|RT_GROUP_SCHED|VHOST|VHOST_NET)([= ]| is not set)' out/.config || true
 
       - name: Build kernel
         run: |

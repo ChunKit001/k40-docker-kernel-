@@ -62,6 +62,15 @@ for k in required_y:
 for k in ("CONFIG_MODULE_SIG_FORCE",):
     check(cfg.get(k) != "y", f"{k} must not be y (got {cfg.get(k)!r})")
 
+# Kernel configs that stock HyperOS VINTF level-5 (framework compatibility_matrix.5,
+# kernel 4.19.110) requires to be disabled. If any is y/m, Build.isBuildConsistent()
+# fails (VintfObject.verifyWithoutAvb error=1) and Android shows the
+# "internal problem with your device" dialog on every boot.
+for k in ("CONFIG_FHANDLE", "CONFIG_IP6_NF_NAT", "CONFIG_RT_GROUP_SCHED",
+          "CONFIG_VHOST", "CONFIG_VHOST_NET"):
+    v = cfg.get(k)
+    check(v not in ("y", "m"), f"{k} must be disabled for VINTF parity (got {v!r})")
+
 img_path = os.path.join(ROOT, "kernel", "out", "arch", "arm64", "boot", "Image")
 img = open(img_path, "rb").read()
 check(len(img) > 10 * 1024 * 1024, f"Image size {len(img)} > 10MiB")
