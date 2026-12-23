@@ -42,10 +42,17 @@ jobs:
 
       - name: Add 4G swap (kernel build needs it)
         run: |
-          sudo fallocate -l 4G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          if swapon --show=NAME --noheadings 2>/dev/null | grep -q '/swapfile'; then
+            echo "/swapfile already active, skip"
+          else
+            sudo swapoff /swapfile 2>/dev/null || true
+            sudo rm -f /swapfile
+            sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+          swapon --show
           free -h
 
       - name: Get standalone clang toolchain (same as K-Nel)
